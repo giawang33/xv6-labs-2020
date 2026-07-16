@@ -80,3 +80,22 @@ kalloc(void)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
 }
+
+// 统计系统的空闲内存总量
+uint64
+freemem(void)
+{
+  struct run *r;
+  uint64 bytes = 0;
+
+  // 访问全局共享的内存链表，加锁
+  acquire(&kmem.lock);
+  r = kmem.freelist;
+  while(r){
+    bytes += PGSIZE;
+    r = r->next;
+  }
+  release(&kmem.lock);
+
+  return bytes;
+}

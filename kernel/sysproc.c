@@ -6,6 +6,7 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "kernel/sysinfo.h"
 
 uint64
 sys_exit(void)
@@ -94,4 +95,38 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_trace(void)
+{
+  int mask;
+  // 从用户态寄存器中获取第 0 个参数
+  if(argint(0, &mask) < 0)
+    return -1;
+
+  // 获取当前运行进程的 PCB，并将掩码存入其中
+  myproc()->trace_mask = mask;
+  return 0;
+}
+
+uint64
+sys_sysinfo(void)
+{
+  struct sysinfo info;
+  uint64 user_addr; // 用户态传进来的结构体指针地址
+  struct proc *p = myproc();
+
+  // 获取用户传进来的第 0 个参数
+  if(argaddr(0, &user_addr) < 0)
+    return -1;
+
+  // 收集系统的数据
+  info.freemem = freemem();
+  info.nproc = nproc();
+
+  if(copyout(p->pagetable, user_addr, (char *)&info, sizeof(info)) < 0)
+    return -1;
+
+  return 0;
 }
