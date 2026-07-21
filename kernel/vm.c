@@ -5,6 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h"  
+#include "proc.h" 
 
 /*
  * the kernel's page table.
@@ -14,6 +16,10 @@ pagetable_t kernel_pagetable;
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
+
+extern int copyin_new(pagetable_t, char *, uint64, uint64);
+
+extern int copyinstr_new(pagetable_t, char *, uint64, uint64);
 
 /*
  * create a direct-map page table for the kernel.
@@ -132,7 +138,7 @@ kvmpa(uint64 va)
   pte_t *pte;
   uint64 pa;
   
-  pte = walk(kernel_pagetable, va, 0);
+  pte = walk(myproc()->kpagetable, va, 0); 
   if(pte == 0)
     panic("kvmpa");
   if((*pte & PTE_V) == 0)
@@ -379,23 +385,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 int
 copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
-  uint64 n, va0, pa0;
-
-  while(len > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > len)
-      n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  return copyin_new(pagetable, dst, srcva, len);
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -405,38 +395,110 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 int
 copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 {
-  uint64 n, va0, pa0;
-  int got_null = 0;
+  return copyinstr_new(pagetable, dst, srcva, max);
+}
 
-  while(got_null == 0 && max > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > max)
-      n = max;
-
-    char *p = (char *) (pa0 + (srcva - va0));
-    while(n > 0){
-      if(*p == '\0'){
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
+// 处理遍历和按层级缩进打印，level 表示当前处于第几级页表 (2为顶层，0为叶子)
+void
+vmprint_walk(pagetable_t pagetable, int level)
+{
+  // 每一页有 512 个页表项
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    
+    if(pte & PTE_V){
+      // 根据层级打出对应的缩进
+      for(int j = 2; j >= level; j--){
+        printf(" ..");
       }
-      --n;
-      --max;
-      p++;
-      dst++;
+      
+      // 打印当前页表项的详细信息
+      uint64 pa = PTE2PA(pte);
+      printf("%d: pte %p pa %p\n", i, pte, pa);
+      
+      // 如果还没到最底层，且它指向了下一级页表
+      if(level > 0 && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
+        // 递归进入下一层
+        vmprint_walk((pagetable_t)pa, level - 1);
+      }
     }
+  }
+}
 
-    srcva = va0 + PGSIZE;
-  }
-  if(got_null){
+// 主接口函数
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  // 从最高层 Level 2 开始向深处遍历
+  vmprint_walk(pagetable, 2);
+}
+
+pagetable_t
+proc_kpagetable(void)
+{
+  pagetable_t kpt = (pagetable_t) kalloc(); // 申请一页物理内存当顶层目录
+  if(kpt == 0)
     return 0;
-  } else {
+  memset(kpt, 0, PGSIZE);
+
+  // 映射必须的硬件设备
+  mappages(kpt, UART0, PGSIZE, UART0, PTE_R | PTE_W);
+  mappages(kpt, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W);
+  mappages(kpt, PLIC, 0x400000, PLIC, PTE_R | PTE_W);
+  mappages(kpt, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X);
+  mappages(kpt, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W);
+  mappages(kpt, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
+
+  return kpt;
+}
+
+// 进程死亡时调用
+void
+proc_freekpagetable(pagetable_t kpt, uint64 kstack)
+{
+  // 内核栈是这个进程独享的，要回收物理内存
+  if(kstack)
+    uvmunmap(kpt, kstack, 1, 1);
+  
+  // 整个系统共享的物理内存不能回收物理页面
+  uvmunmap(kpt, UART0, 1, 0);
+  uvmunmap(kpt, VIRTIO0, 1, 0);
+  uvmunmap(kpt, PLIC, 0x400000 / PGSIZE, 0);
+  uvmunmap(kpt, KERNBASE, ((uint64)etext - KERNBASE) / PGSIZE, 0);
+  uvmunmap(kpt, (uint64)etext, (PHYSTOP - (uint64)etext) / PGSIZE, 0);
+  uvmunmap(kpt, TRAMPOLINE, 1, 0);
+
+  freewalk(kpt);
+}
+
+// 同步用户页表到内核专属页表
+int
+u2kvmcopy(pagetable_t pagetable, pagetable_t kpagetable, uint64 oldsz, uint64 newsz)
+{
+  pte_t *pte_from, *pte_to;
+  uint64 i, pa;
+  uint flags;
+
+  if(newsz >= PLIC)
     return -1;
+
+  for(i = PGROUNDUP(oldsz); i < newsz; i += PGSIZE){
+    // 在用户页表中找到 PTE
+    if((pte_from = walk(pagetable, i, 0)) == 0)
+      panic("u2kvmcopy: src pte does not exist");
+    if((*pte_from & PTE_V) == 0)
+      panic("u2kvmcopy: page not present");
+    
+    pa = PTE2PA(*pte_from);
+    
+    // 剥夺 PTE_U 权限
+    flags = PTE_FLAGS(*pte_from) & ~PTE_U;
+
+    // 将物理地址和修改后的权限，写入内核页表
+    if((pte_to = walk(kpagetable, i, 1)) == 0)
+      panic("u2kvmcopy: dest pte walk failed");
+    *pte_to = PA2PTE(pa) | flags;
   }
+  return 0;
 }
