@@ -60,6 +60,9 @@ sys_sleep(void)
 
   if(argint(0, &n) < 0)
     return -1;
+
+  backtrace();
+
   acquire(&tickslock);
   ticks0 = ticks;
   while(ticks - ticks0 < n){
@@ -94,4 +97,41 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  struct proc *p = myproc(); // 获取当前正在运行的进程
+
+  // 接收用户传进来的前两个参数：ticks 和 handler
+  if(argint(0, &ticks) < 0 || argaddr(1, &handler) < 0)
+    return -1;
+
+  // 把参数存进进程的属性里
+  p->alarm_interval = ticks;
+  p->alarm_handler = handler;
+  
+  // 重置计数器和状态
+  p->ticks_count = 0;
+  p->is_alarming = 0;
+
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+  
+  // 恢复现场
+  *p->trapframe = *p->alarm_trapframe;
+  
+  // 允许下一次闹钟响起
+  p->is_alarming = 0;
+  
+  // 把恢复好的 a0 作为返回值传出去
+  return p->trapframe->a0;
 }

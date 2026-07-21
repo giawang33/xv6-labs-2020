@@ -77,8 +77,28 @@ usertrap(void)
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if(which_dev == 2) {
+    // 如果这个进程设定了闹钟，并且当前没有在处理上一个闹钟
+    if(p->alarm_interval != 0 && p->is_alarming == 0) {
+      p->ticks_count++;
+      
+      // 闹钟响
+      if(p->ticks_count == p->alarm_interval) {
+        // 标记正在处理闹钟，防止被打断的过程中又响一次
+        p->is_alarming = 1;
+        
+        // 把被打断时的一整套寄存器状态（现场）备份起来
+        *p->alarm_trapframe = *p->trapframe;
+        
+        // 把下一条要执行的程序指针改成闹钟函数的地址
+        p->trapframe->epc = p->alarm_handler;
+        
+        // 重置计数器
+        p->ticks_count = 0;
+      }
+    }
     yield();
+  }
 
   usertrapret();
 }

@@ -103,4 +103,9 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int alarm_interval;          // 设定的闹钟间隔（ticks数）
+  uint64 alarm_handler;        // 闹钟响了要去执行的函数地址
+  int ticks_count;             // 记录当前已经过了多少个 ticks
+  int is_alarming;             // 标记当前是否正在执行闹钟函数
+  struct trapframe *alarm_trapframe; // 用来保存被打断时的现场，方便后面恢复
 };

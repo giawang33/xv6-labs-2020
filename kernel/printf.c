@@ -121,6 +121,9 @@ panic(char *s)
   printf("panic: ");
   printf(s);
   printf("\n");
+
+  backtrace();
+
   panicked = 1; // freeze uart output from other CPUs
   for(;;)
     ;
@@ -131,4 +134,28 @@ printfinit(void)
 {
   initlock(&pr.lock, "pr");
   pr.locking = 1;
+}
+
+void
+backtrace(void)
+{
+  printf("backtrace:\n");
+  
+  // 获取当前的 fp
+  uint64 fp = r_fp();
+  
+  // 确定当前栈所在那一页的顶部和底部
+  uint64 bottom = PGROUNDDOWN(fp);
+  uint64 top = PGROUNDUP(fp);
+  
+  // 开启循环
+  while(fp < top && fp >= bottom) {
+    // 获取返回地址 ra
+    uint64 ra = *((uint64*)(fp - 8));
+
+    printf("%p\n", ra);
+    
+    // 把 fp 更新为上一层函数的 fp
+    fp = *((uint64*)(fp - 16));
+  }
 }
