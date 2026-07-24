@@ -67,6 +67,32 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 13 || r_scause() == 15) {
+
+     uint64 fault_va = r_stval(); // 获取虚拟地址
+    
+     // 检查这个地址是不是真的超出了进程申请的范围
+     if(fault_va >= p->sz || fault_va < p->trapframe->sp) {
+       p->killed = 1;
+     } else {
+       // 将地址向下取整到页的边界
+       fault_va = PGROUNDDOWN(fault_va);
+      
+       // 分配一页真正的物理内存
+       char *mem = kalloc();
+       if(mem == 0) {
+         p->killed = 1; // 物理内存耗尽，只能杀死进程
+       } else {
+         // 把新内存清零
+         memset(mem, 0, PGSIZE);
+         
+         // 将物理内存和虚拟地址在页表里映射
+         if(mappages(p->pagetable, fault_va, PGSIZE, (uint64)mem, PTE_W|PTE_R|PTE_U) != 0){
+           kfree(mem);
+           p->killed = 1; // 映射失败，释放内存并杀死进程
+         }
+       }
+     }
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());

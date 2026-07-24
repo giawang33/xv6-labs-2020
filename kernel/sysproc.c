@@ -43,12 +43,25 @@ sys_sbrk(void)
 {
   int addr;
   int n;
+  struct proc *p = myproc(); // 获取当前进程
 
   if(argint(0, &n) < 0)
     return -1;
-  addr = myproc()->sz;
-  if(growproc(n) < 0)
-    return -1;
+
+  addr = p->sz; // 记录下原来的进程大小，要返回给用户程序的起始地址
+
+  // 如果 n 是负数，说明程序要退回内存，将其销毁
+  if(n < 0) {
+    // 调用 uvmdealloc 把这段内存真正释放掉
+    uvmdealloc(p->pagetable, p->sz, p->sz + n);
+  }
+
+  // 直接把进程的大小加上 n，假装分配了
+  p->sz = p->sz + n;
+
+  // if(growproc(n) < 0)
+  //   return -1;
+
   return addr;
 }
 
