@@ -8,6 +8,7 @@
 #include "spinlock.h"
 #include "riscv.h"
 #include "defs.h"
+#include "kernel/param.h"
 
 void freerange(void *pa_start, void *pa_end);
 
@@ -21,12 +22,15 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  // 遍历初始化 NCPU 把锁
+  for(int i = 0; i < NCPU; i++) {
+    initlock(&kmem[i].lock, "kmem");
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +60,19 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // 关中断
+  push_off(); 
+  
+  // 获取当前 CPU 的核心编号
+  int id = cpuid();
+
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
+
+  // 开中断，允许 CPU 继续响应其他事件
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,11 +83,38 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off(); // 关中断，防干扰
+  int id = cpuid();
+
+  // 优先从当前 CPU 的空闲链表中尝试分配内存
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
+  
+  if(r) {
+    // 当前 CPU 资源充足，直接分配
+    kmem[id].freelist = r->next;
+    release(&kmem[id].lock);
+  } else {
+    // 当前 CPU 的空闲链表为空。注意先释放自身的锁，以避免死锁。
+    release(&kmem[id].lock);
+
+    // 遍历其他 CPU
+    for(int i = 0; i < NCPU; i++) {
+      if(i == id) continue;
+      
+      acquire(&kmem[i].lock);
+      r = kmem[i].freelist;
+      
+      if(r) {
+        kmem[i].freelist = r->next;
+        release(&kmem[i].lock);
+        break; 
+      }
+      release(&kmem[i].lock);    // 未获取到，释放当前遍历的锁，继续查找下一个
+    }
+  }
+  
+  pop_off(); // 恢复中断
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
