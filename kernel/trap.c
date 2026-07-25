@@ -67,6 +67,12 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 15) { // 如果是写缺页异常
+    uint64 fault_va = r_stval(); // 获取引发异常的虚拟地址
+    
+    if(cow_page_handler(p->pagetable, PGROUNDDOWN(fault_va)) < 0) {
+      p->killed = 1; // 如果内存耗尽或非法访问，杀掉进程
+    }
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());

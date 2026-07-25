@@ -311,22 +311,30 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
+    
+      // COW 逻辑
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    // 如果这页原本是可以写的（PTE_W），剥夺其写权限，并标记 COW
+    if(flags & PTE_W) {
+      flags = (flags & ~PTE_W) | PTE_C;   // 准备给子进程的新权限
+      *pte = (*pte & ~PTE_W) | PTE_C;     // 修改父进程的当前权限
     }
+
+    // 不分配新物理内存，直接把原来的物理地址 (pa) 映射给子进程
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
+      goto err; // 映射失败才报错
+    }
+
+    // 计数加一
+    kaddref((void*)pa);
   }
   return 0;
 
@@ -355,12 +363,26 @@ int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
+  pte_t *pte;
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
+
+    // 遇到越界恶意地址，直接拒绝，不调用 walk
+    if(va0 >= MAXVA)
+      return -1;
+
+    // 在获取物理地址之前，先查这页是不是 COW 页
+    pte = walk(pagetable, va0, 0);
+    if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_U) && (*pte & PTE_C)){
+      if(cow_page_handler(pagetable, va0) < 0)
+        return -1; // 内存耗尽等错误，直接返回失败
+    }
+
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
       return -1;
+
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
@@ -439,4 +461,38 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   } else {
     return -1;
   }
+}
+
+// 处理 COW 缺页异常
+int cow_page_handler(pagetable_t pagetable, uint64 va) {
+  // 虚拟地址不能超过系统上限
+  if(va >= MAXVA) 
+    return -1;
+
+  // 找到对应的页表项 (PTE)
+  pte_t *pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    return -1; // 内存压根不存在，或者不是用户内存，报错
+
+  // 检查有没有 PTE_C，如果没有，说明是程序真的写错内存了，报错
+  if((*pte & PTE_C) == 0)
+    return -1;
+
+  // 分配一页全新的物理内存
+  uint64 pa = PTE2PA(*pte);
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1; // 物理内存真耗尽了
+
+  // 把原来那页的数据拷过来
+  memmove(mem, (char*)pa, PGSIZE);
+
+  // 删去 COW 标记，补上可写权限（PTE_W）
+  uint flags = (PTE_FLAGS(*pte) & ~PTE_C) | PTE_W;
+  *pte = PA2PTE((uint64)mem) | flags;
+
+  // 释放原来的物理内存
+  kfree((void*)pa);
+
+  return 0;
 }

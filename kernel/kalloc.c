@@ -18,6 +18,12 @@ struct run {
   struct run *next;
 };
 
+// 引用计数
+struct {
+  struct spinlock lock;
+  int count[PHYSTOP / PGSIZE]; // 整个系统有多少页物理内存，就准备多少个格子
+} ref;
+
 struct {
   struct spinlock lock;
   struct run *freelist;
@@ -27,6 +33,7 @@ void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&ref.lock, "ref");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +42,12 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    // 开机初始化时，先把每一页的引用计数设为 1
+    // 这样下面的 kfree 把它减到 0 时，就能将其放入空闲链表
+    ref.count[(uint64)p / PGSIZE] = 1;
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by v,
@@ -50,6 +61,20 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  // 引用计数减1
+  acquire(&ref.lock);
+  int index = (uint64)pa / PGSIZE;
+  if(ref.count[index] <= 0)
+    panic("kfree: double free"); // 如果已经是 0 了还要减，说明有错误
+  
+  ref.count[index] -= 1;
+  int current_count = ref.count[index];
+  release(&ref.lock);
+
+  // 如果还有人共用这块内存，直接原路返回，不释放物理内存
+  if(current_count > 0)
+    return;
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +101,25 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r){
     memset((char*)r, 5, PGSIZE); // fill with junk
+    // 刚分配出来的新内存，只有 1 个人在用
+    acquire(&ref.lock);
+    ref.count[(uint64)r / PGSIZE] = 1;
+    release(&ref.lock);
+  }
+
   return (void*)r;
+}
+
+// 增加引用计数的函数
+void
+kaddref(void *pa)
+{
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    return;
+    
+  acquire(&ref.lock);
+  ref.count[(uint64)pa / PGSIZE] += 1;
+  release(&ref.lock);
 }
