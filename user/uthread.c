@@ -11,10 +11,30 @@
 #define MAX_THREAD  4
 
 
+// 在内存里为每个线程划出的空间
+struct context {
+  uint64 ra;  // 返回地址
+  uint64 sp;  // 栈指针
+  
+  // Callee-saved 寄存器
+  uint64 s0;
+  uint64 s1;
+  uint64 s2;
+  uint64 s3;
+  uint64 s4;
+  uint64 s5;
+  uint64 s6;
+  uint64 s7;
+  uint64 s8;
+  uint64 s9;
+  uint64 s10;
+  uint64 s11;
+};
+
 struct thread {
   char       stack[STACK_SIZE]; /* the thread's stack */
   int        state;             /* FREE, RUNNING, RUNNABLE */
-
+  struct context context;       // 存放该线程的寄存器快照
 };
 struct thread all_thread[MAX_THREAD];
 struct thread *current_thread;
@@ -63,6 +83,7 @@ thread_schedule(void)
      * Invoke thread_switch to switch from t to next_thread:
      * thread_switch(??, ??);
      */
+    thread_switch((uint64)&t->context, (uint64)&current_thread->context);
   } else
     next_thread = 0;
 }
@@ -77,6 +98,12 @@ thread_create(void (*func)())
   }
   t->state = RUNNABLE;
   // YOUR CODE HERE
+
+  // 指定函数的入口点，伪造返回地址
+  t->context.ra = (uint64)func;
+  
+  // 初始化栈顶指针
+  t->context.sp = (uint64)t->stack + STACK_SIZE;
 }
 
 void 
@@ -161,3 +188,4 @@ main(int argc, char *argv[])
   thread_schedule();
   exit(0);
 }
+
