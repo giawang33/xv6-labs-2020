@@ -6,6 +6,15 @@
 #include "proc.h"
 #include "defs.h"
 
+#include "sleeplock.h"
+#include "fs.h"
+#include "stat.h"
+#include "file.h"
+#include "fcntl.h"
+
+#define PTE_D (1L << 7) // 脏页标记
+extern pte_t *walk(pagetable_t pagetable, uint64 va, int alloc);
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -133,6 +142,11 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+
+  // 初始化 VMA 记录
+  for(int i = 0; i < NVMA; i++){
+    p->vmas[i].valid = 0;
+  }
 
   return p;
 }
@@ -296,6 +310,15 @@ fork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      // 结构体直接赋值，连带映射范围和权限一起传给子进程
+      np->vmas[i] = p->vmas[i];
+      // 引用计数加一
+      filedup(np->vmas[i].f);
+    }
+  }
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -343,6 +366,34 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // 写回脏数据，解除映射
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      struct vma *v = &p->vmas[i];
+      
+      // 如果是共享映射，检查是否被写过
+      if(v->flags & MAP_SHARED){
+        for(uint64 a = v->addr; a < v->addr + v->length; a += PGSIZE){
+          pte_t *pte = walk(p->pagetable, a, 0);
+          if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_D)){
+            begin_op();
+            ilock(v->f->ip);
+            writei(v->f->ip, 1, a, v->offset + (a - v->addr), PGSIZE);
+            iunlock(v->f->ip);
+            end_op();
+          }
+        }
+      }
+      
+      // 拔掉页表中的映射，把物理内存还给系统
+      uvmunmap(p->pagetable, v->addr, v->length / PGSIZE, 1);
+      
+      // 取消对文件的引用
+      fileclose(v->f);
+      v->valid = 0;
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

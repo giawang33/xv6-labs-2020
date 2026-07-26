@@ -82,6 +82,19 @@ struct trapframe {
 
 enum procstate { UNUSED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// VMA 结构体，记录 mmap 映射在虚拟内存中的每一块区域
+struct vma {
+  int valid;          // 这块 VMA 是否正在被使用
+  uint64 addr;        // 映射到用户空间的虚拟内存起始地址
+  int length;         // 映射的字节长度
+  int prot;           // 读写权限 (PROT_READ / PROT_WRITE)
+  int flags;          // 映射标志 (MAP_SHARED / MAP_PRIVATE)
+  struct file *f;     // 指向被映射的底层文件对象
+  int offset;         // 文件的偏移量
+};
+
+#define NVMA 16       // 咱们定一个小目标：每个进程最多支持 16 个 VMA 映射
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -103,4 +116,5 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vma vmas[NVMA];       // VMA 记录
 };

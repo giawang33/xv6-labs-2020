@@ -15,6 +15,10 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "kernel/memlayout.h"
+
+#define PTE_D (1L << 7)
+extern pte_t *walk(pagetable_t pagetable, uint64 va, int alloc);
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -482,5 +486,113 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length, prot, flags, fd, offset;
+  struct file *f;
+  struct proc *p = myproc();
+
+  // 获取 6 个参数
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0 || argint(2, &prot) < 0 ||
+     argint(3, &flags) < 0 || argfd(4, &fd, &f) < 0 || argint(5, &offset) < 0)
+    return -1;
+
+  // 权限校验
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && f->writable == 0)
+    return -1;
+
+  // 寻找一个空闲 VMA 槽位
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid == 0){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0) panic("sys_mmap: no free vma");
+
+  // 计算映射地址
+  uint64 map_addr = TRAPFRAME;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && p->vmas[i].addr < map_addr){
+      map_addr = p->vmas[i].addr;
+    }
+  }
+  // 向下对齐到页边界
+  map_addr = PGROUNDDOWN(map_addr - length);
+
+  v->valid = 1;
+  v->addr = map_addr;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->offset = offset;
+  
+  // 增加底层文件对象的引用计数
+  v->f = f;
+  filedup(v->f);
+
+  // 把分配好的虚拟首地址返回给用户
+  return map_addr;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+  struct proc *p = myproc();
+
+  // 获取用户传进来的地址和长度
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0)
+    return -1;
+
+  // 找到对应的 VMA
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && addr >= p->vmas[i].addr && addr < p->vmas[i].addr + p->vmas[i].length){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0) return -1; // 没找到对应的映射记录
+
+  // 如果是共享映射，且数据被修改过，必须写回磁盘
+  if(v->flags & MAP_SHARED){
+    for(uint64 a = addr; a < addr + length; a += PGSIZE){
+      pte_t *pte = walk(p->pagetable, a, 0);
+      // 如果这页存在，并且 PTE_D (Dirty) 位是 1
+      if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_D)){
+        begin_op();
+        ilock(v->f->ip);
+        // 把数据强行写回磁盘文件里对应的位置
+        writei(v->f->ip, 1, a, v->offset + (a - v->addr), PGSIZE);
+        iunlock(v->f->ip);
+        end_op();
+      }
+    }
+  }
+
+  // 释放物理内存
+  uvmunmap(p->pagetable, addr, length / PGSIZE, 1);
+
+  // 更新
+  if(addr == v->addr){
+    v->addr += length;
+    v->length -= length;
+  } else {
+    v->length -= length;
+  }
+
+  if(v->length == 0){
+    fileclose(v->f);
+    v->valid = 0;
+  }
+
   return 0;
 }

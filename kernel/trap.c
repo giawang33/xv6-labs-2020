@@ -6,6 +6,12 @@
 #include "proc.h"
 #include "defs.h"
 
+#include "kernel/sleeplock.h"
+#include "fs.h"
+#include "stat.h"
+#include "file.h"
+#include "fcntl.h"
+
 struct spinlock tickslock;
 uint ticks;
 
@@ -67,6 +73,47 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 13 || r_scause() == 15) {
+    uint64 fault_va = r_stval(); // 获取引发缺页的那个虚拟地址
+    
+    struct vma *v = 0;
+    for(int i = 0; i < NVMA; i++) {
+      if(p->vmas[i].valid && fault_va >= p->vmas[i].addr && fault_va < p->vmas[i].addr + p->vmas[i].length) {
+        v = &p->vmas[i];
+        break;
+      }
+    }
+
+    if(v != 0) {
+      // 分配一页真正的物理内存
+      char *pa = kalloc();
+      if(pa == 0) {
+        p->killed = 1; // 物理内存耗尽，杀死进程
+      } else {
+        memset(pa, 0, PGSIZE); // 初始化清零
+        
+        // 计算偏移量，从底层磁盘文件里把这一页的数据读出来
+        uint64 offset = v->offset + PGROUNDDOWN(fault_va) - v->addr;
+        ilock(v->f->ip);
+        readi(v->f->ip, 0, (uint64)pa, offset, PGSIZE);
+        iunlock(v->f->ip);
+        
+        // 将 VMA 的保护属性转换成底层的 PTE 页表标志位
+        int flags = PTE_U | PTE_V;
+        if(v->prot & PROT_READ)  flags |= PTE_R;
+        if(v->prot & PROT_WRITE) flags |= PTE_W;
+        if(v->prot & PROT_EXEC)  flags |= PTE_X;
+        
+        // 绑定物理页和报错的虚拟地址
+        if(mappages(p->pagetable, PGROUNDDOWN(fault_va), PGSIZE, (uint64)pa, flags) != 0) {
+          kfree(pa);
+          p->killed = 1; // 映射失败，杀死进程
+        }
+      }
+    } else {
+      // 没找到，程序越界访问了非法内存，杀死进程
+      p->killed = 1; 
+    }
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
