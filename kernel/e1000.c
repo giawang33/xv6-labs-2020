@@ -102,6 +102,38 @@ e1000_transmit(struct mbuf *m)
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after sending.
   //
+
+  // 加锁防止竞争
+  acquire(&e1000_lock);
+
+  // 从硬件寄存器中读取当前的尾部索引
+  uint32 idx = regs[E1000_TDT];
+  
+  // 获取对应的描述符
+  struct tx_desc *desc = &tx_ring[idx];
+
+  if((desc->status & E1000_TXD_STAT_DD) == 0){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // 释放旧 mbuf，防止内存泄漏
+  if(tx_mbufs[idx]){
+    mbuffree(tx_mbufs[idx]);
+  }
+
+  desc->addr = (uint64)m->head; // 数据的物理内存地址
+  desc->length = m->len;        // 数据长度
+
+  // 设置命令标志位
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+
+  tx_mbufs[idx] = m;
+
+  // 更新硬件的尾部索引
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   
   return 0;
 }
@@ -115,6 +147,37 @@ e1000_recv(void)
   // Check for packets that have arrived from the e1000
   // Create and deliver an mbuf for each packet (using net_rx()).
   //
+
+  while(1){
+    // 获取下一个要接收的描述符索引
+    uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    struct rx_desc *desc = &rx_ring[idx];
+
+    // 检查这个描述符的 DD 位是否被硬件置 1
+    if((desc->status & E1000_RXD_STAT_DD) == 0){
+      break;
+    }
+
+    // 取出收到数据的 mbuf，并更新其实际有效长度
+    struct mbuf *m = rx_mbufs[idx];
+    m->len = desc->length;
+
+    net_rx(m);
+
+    // 申请一个新的空 mbuf 填补空缺
+    m = mbufalloc(0);
+    if(m == 0) {
+      panic("e1000_recv: mbufalloc failed");
+    }
+    
+    // 更新当前位置的描述符，指向新分配的空内存
+    rx_mbufs[idx] = m;
+    desc->addr = (uint64)m->head;
+    desc->status = 0;
+
+    // 更新硬件的尾部寄存器
+    regs[E1000_RDT] = idx;
+  }
 }
 
 void
