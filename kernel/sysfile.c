@@ -322,6 +322,39 @@ sys_open(void)
     return -1;
   }
 
+  // 软链接追踪
+  if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+    int depth = 0;
+    // 最多跳转 10 次
+    while(ip->type == T_SYMLINK) {
+      if(depth >= 10) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      
+      // 读取软链接文件里存的目标路径
+      char target[MAXPATH];
+      if(readi(ip, 0, (uint64)target, 0, MAXPATH) < 0) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      
+      // 解锁当前的软链接 inode
+      iunlockput(ip);
+      
+      // 重新寻找 inode
+      if((ip = namei(target)) == 0) {
+        end_op();
+        return -1;
+      }
+      
+      ilock(ip);
+      depth++;
+    }
+  }
+
   if((f = filealloc()) == 0 || (fd = fdalloc(f)) < 0){
     if(f)
       fileclose(f);
@@ -482,5 +515,35 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  // 获取参数
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  // 开启事务
+  begin_op();
+
+  // 创建这个软链接文件
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+
+  // 把目标路径作为一个字符串，写进软链接文件的数据块里
+  if(writei(ip, 0, (uint64)target, 0, strlen(target)) != strlen(target)) {
+    panic("symlink: writei failed");
+  }
+
+  // 解锁并放回 inode，结束事务
+  iunlockput(ip);
+  end_op();
   return 0;
 }

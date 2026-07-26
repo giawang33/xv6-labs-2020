@@ -401,6 +401,40 @@ bmap(struct inode *ip, uint bn)
     return addr;
   }
 
+  bn -= NINDIRECT;
+
+  // 双重间接块处理逻辑
+  if(bn < NDOUBLY_INDIRECT){
+    // 先分配第一级
+    if((addr = ip->addrs[NDIRECT+1]) == 0){
+      ip->addrs[NDIRECT+1] = addr = balloc(ip->dev);
+    }
+    struct buf *bp = bread(ip->dev, addr);
+    uint *a = (uint*)bp->data;
+
+    int idx1 = bn / NINDIRECT; // 第一级目录的索引
+    int idx2 = bn % NINDIRECT; // 第二级目录的索引
+
+    // 加载/分配第一级指向的那个第二级块
+    if((addr = a[idx1]) == 0){
+      a[idx1] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+    brelse(bp);
+
+    // 找最终的物理数据块
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[idx2]) == 0){
+      a[idx2] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+    brelse(bp);
+    
+    // 返回真实物理地址
+    return addr;
+  }
+
   panic("bmap: out of range");
 }
 
@@ -430,6 +464,29 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 释放双重间接块
+  if(ip->addrs[NDIRECT+1]){
+    struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT+1]); // 读出第一级
+    uint *a = (uint*)bp->data;
+    
+    for(int j = 0; j < NINDIRECT; j++){
+      if(a[j]){
+        struct buf *bp2 = bread(ip->dev, a[j]); // 读出第二级
+        uint *a2 = (uint*)bp2->data;
+        
+        for(int k = 0; k < NINDIRECT; k++){
+          if(a2[k])
+            bfree(ip->dev, a2[k]); // 释放最终的数据块
+        }
+        brelse(bp2);
+        bfree(ip->dev, a[j]); // 释放第二级索引块
+      }
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT+1]); // 释放第一级索引块
+    ip->addrs[NDIRECT+1] = 0;
   }
 
   ip->size = 0;
